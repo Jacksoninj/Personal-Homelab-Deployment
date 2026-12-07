@@ -1,98 +1,106 @@
 # Personal-Homelab-Deployment
 A tech-blog on the road to all-in-one homelab
 
+**English** · [繁體中文](README.zh-HK.md)
+
 ---
 
-## 用一部舊 mini PC 砌 24/7 個人 AI Agent：OpenClaw、iGPU embedding 同按頁 RAG
+## Building a 24/7 personal AI agent on an old mini PC: OpenClaw, iGPU embedding and page-level RAG
 
 *2026-12-07*
 
-我想要一個全日運作嘅私人 AI 助手。佢要記得嘢，可以喺 Telegram 叫佢做嘢，又可以即刻搵到我啲大學筆記。我唔想租雲端伺服器，結果用咗一部舊 mini PC（第 8 代 i5，內置 UHD 630），加上一部平時瞓覺、有 RTX 4080 嘅 Windows 機。呢篇記低整體架構，同埋幾個踩過嘅坑。
+I wanted a private AI assistant that runs around the clock. It has to remember things, take orders over Telegram, and instantly find my university notes. I didn't want to rent a cloud server, so I ended up using an old mini PC (8th-gen i5 with integrated UHD 630), plus a Windows machine that usually sleeps but has an RTX 4080. This post records the overall architecture and a few pitfalls I ran into.
 
-### 架構一覽
+### Architecture at a glance
 
+```text
+             Telegram / WhatsApp / LocalSend
+                          │
+┌────────────────── Proxmox VE (old mini PC) ───────────────────┐
+│ macOS VM ─ OpenClaw Gateway (listens on localhost only)       │
+│   ├─ agents: daily (DeepSeek), local model, image gen, groups │
+│   ├─ rag-library plugin: ingest + image transcription         │
+│   └─ personal-rag MCP: page-level index + rerank              │
+│ LXC ─ OpenVINO on the iGPU: embedding + reranker              │
+│ OpenWRT, NAS                                                  │
+└───────────────────────────────────────────────────────────────┘
+                    │ reverse SSH tunnel + Wake-on-LAN
+        Windows (RTX 4080): Qwen4 35B, Ollama, ComfyUI
 ```
-           Telegram / WhatsApp / LocalSend
-                        │
-┌──────────── Proxmox VE（舊 mini PC）─────────────┐
-│ macOS VM ─ OpenClaw Gateway（只聽 localhost）      │
-│   ├─ 多個 agent：日常（DeepSeek）、本機模型、生圖、群組 │
-│   ├─ rag-library 插件：入庫、睇圖轉寫               │
-│   └─ personal-rag MCP：按頁索引 + rerank            │
-│ LXC ─ OpenVINO 喺 iGPU：embedding + reranker       │
-│ OpenWRT、NAS                                      │
-└───────────────────────────────────────────────────┘
-          │ 反向 SSH 隧道 + Wake-on-LAN
-   Windows（RTX 4080）：Qwen4 35B、Ollama、ComfyUI
-```
 
-- **Gateway 唔對外開放**。外出時用 Tailscale：Proxmox 做 subnet router，部手機或手提電腦就好似喺屋企內網咁。
-- **按任務揀模型**：日常對話用 DeepSeek Flash，難題轉 V4 Pro。私隱內容同睇圖轉寫，就交畀屋企 GPU 上面嘅 Qwen4 35B（A3B MoE）。
-- **Windows 平時瞓覺**：插件發現連唔到，就自動送 Wake-on-LAN，最多等 150 秒。電費同噪音都慳返。
+- **The gateway is not exposed to the internet.** When I'm away from home I use Tailscale: Proxmox acts as a subnet router, so my phone or laptop behaves as if it were on the home LAN.
+- **Pick the model per task**: DeepSeek Flash for everyday chat, switching to V4 Pro for hard problems. Private content and image transcription go to Qwen4 35B (A3B MoE) on the home GPU.
+- **The Windows box sleeps most of the time**: when the plugin finds it unreachable it sends Wake-on-LAN automatically and waits up to 150 seconds. That saves both power and noise.
 
-### 個人 RAG：由 PDF 到答案
+### Personal RAG: from PDF to answer
 
-#### 入庫
-1. **有文字層嘅 PDF**：直接抽字。
-2. **掃描頁、數學公式、圖表**：交畀 Qwen4 睇圖，轉寫成 Markdown 同 LaTeX；圖表就轉成表格。GPU 機瞓緊嘅時候，先用 macOS 內置 OCR 頂住，標做待處理，醒咗再補做。
-3. **Office 檔**：LibreOffice 喺 sandbox 入面轉做 PDF，並且禁止上網；Excel 直接拆成表格；PowerPoint 連講者備註一齊讀。
-4. 每份文件存成一個 Markdown 檔，每頁有「## 第 N 頁」標題，另外保留原頁圖片，方便核對。
+#### Ingestion
 
-#### Embedding 同 rerank 用 iGPU 跑
-UHD 630 唔算快，但跑 300M 嘅 EmbeddingGemma 同 0.6B 嘅 reranker 已經夠用，又可以將 CPU 留畀其他服務。用 OpenVINO 要留意兩樣嘢：
+1. **PDFs with a text layer**: extract the text directly.
+2. **Scanned pages, math and charts**: hand them to Qwen4 to transcribe into Markdown and LaTeX; charts become tables. While the GPU machine is asleep, fall back to macOS's built-in OCR, mark the item as pending, and redo it once the machine wakes up.
+3. **Office files**: LibreOffice converts them to PDF inside a sandbox with networking disabled; Excel is unpacked directly into tables; PowerPoint is read together with the speaker notes.
+4. Each document becomes a single Markdown file with one `## Page N` heading per page, and the original page images are kept alongside for cross-checking.
 
-- **動態形狀會令 GPU kernel cache 無限增長。** 每個新 input 長度都會編譯一次 kernel，再寫入 cache，結果每小時大約多 1 GB，好快就塞滿磁碟。解決方法：將輸入長度分成 7 級（32 至 2048 token），batch 大小分成 4 級，最多只有 28 種形狀。
-- **reranker 用固定形狀。** 試過 int8 動態量化，喺 iGPU 上極慢；最後用 fp16 加固定形狀 [8, 256]，每次大約 3.5 秒。
-- LXC 入面嘅 GPU 記憶體會計入 cgroup。測試時一定要用 `systemd-run -p MemoryMax=…` 限住，我試過兩次唔小心 OOM，殺咗正式服務。
+#### Embedding and rerank on the iGPU
 
-#### 點樣知道有冇改善：自己整評估集
-我由自己啲筆記抽樣，寫咗 55 條題，一半廣東話、一半英文。每條題接受多個正確答案：同一內容喺另一份文件、或者相鄰一頁都計啱。指標用 MRR（答啱位置倒數嘅平均值），容許 ±1 頁：
+The UHD 630 isn't fast, but it's enough for a 300M EmbeddingGemma plus a 0.6B reranker, and it leaves the CPU free for other services. With OpenVINO, two things to watch:
 
-| 做法 | MRR | 第一名答啱 |
+- **Dynamic shapes make the GPU kernel cache grow without bound.** Every new input length compiles a kernel and writes it to the cache — roughly 1 GB more per hour, which fills the disk fast. The fix: bucket input lengths into 7 levels (32–2048 tokens) and batch sizes into 4 levels, giving at most 28 shapes.
+- **Use a fixed shape for the reranker.** I tried int8 dynamic quantization and it was extremely slow on the iGPU; in the end I used fp16 with a fixed shape of `[8, 256]`, about 3.5 seconds per call.
+- GPU memory inside an LXC counts against the cgroup. Always bound tests with `systemd-run -p MemoryMax=…`; I OOM-killed the production service twice by accident.
+
+#### Knowing whether it got better: build your own eval set
+
+I sampled my own notes and wrote 55 questions, half Cantonese and half English. Each question accepts several correct answers: the same content in another document, or on an adjacent page, counts. The metric is MRR (mean reciprocal rank of the correct location), with a ±1 page tolerance:
+
+| Approach | MRR | Correct at #1 |
 |---|---|---|
-| 最基本：向量 0.7 + 關鍵字 0.3 混合搜尋 | 0.71 | 32/55 |
-| 加英文改寫（多句搜尋，用 RRF 合併） | 0.81 | 39/55 |
-| 改用按頁切嘅索引 | 0.86 | 43/55 |
-| **再加 Qwen3-Reranker，同原本排名 RRF 合併** | **0.90** | **47/55** |
+| Baseline: hybrid search, vector 0.7 + keyword 0.3 | 0.71 | 32/55 |
+| + English rewrite (multi-query search, merged with RRF) | 0.81 | 39/55 |
+| Switch to a page-level index | 0.86 | 43/55 |
+| **+ Qwen3-Reranker merged with the original ranking via RRF** | **0.90** | **47/55** |
 
-幾個發現：
+A few findings:
 
-1. **廣東話問英文筆記，加一句英文改寫最抵。** 幾乎唔使額外時間，中文題嘅 MRR 由 0.66 升到 0.86。
-2. **reranker 單獨用反而更差。** 一定要同原本排名用 RRF 合併先有效。小型 cross-encoder（gte-multilingual-base）幫助有限；換成 Qwen3-Reranker-0.6B 先明顯見效，尤其係中文題。
-3. **按頁切比固定 400 token 好。** OpenClaw 內置嘅切法唔理頁數，一段通常夾住 3–4 頁，頁碼唔準，又有雜訊。改成一頁一段，再刪走每頁重複嘅版權頁腳同轉寫聲明，第一名答啱多咗 4–6 條題。
-4. **評估集本身都會錯。** 第一版每條題只接受一個答案，結果低估咗所有方法。改成接受多個答案之後，排名先合理。
+1. **For Cantonese questions over English notes, one English rewrite is the best value.** It costs almost no extra time, and MRR on Chinese questions rises from 0.66 to 0.86.
+2. **The reranker on its own is actually worse.** It only helps when merged with the original ranking via RRF. A small cross-encoder (gte-multilingual-base) gave limited gains; switching to Qwen3-Reranker-0.6B was where it became obvious, especially on Chinese questions.
+3. **Page-level chunking beats a fixed 400 tokens.** OpenClaw's built-in chunker ignores page boundaries, so a chunk usually spans 3–4 pages: the page numbers are wrong and it adds noise. One chunk per page, with the repeated copyright footer and transcription notice removed, gained 4–6 more correct #1 answers.
+4. **The eval set itself can be wrong.** The first version accepted only one answer per question, which underestimated every approach. Once I accepted multiple answers, the ranking made sense.
 
-#### 用 MCP 畀所有 AI 共用
-RAG 包裝成一個唯讀 MCP server，提供 `rag_search`、`rag_read`、`rag_list` 三個工具，所有 AI 共用同一個文件庫：
+#### Sharing it with every AI over MCP
 
-- 屋企嘅 agent：喺 VM 本機直接行；
-- Claude Code、Codex 等 coding agent：經 SSH 用 stdio；
-- ChatGPT 同網頁版、手機版 Claude：經 Cloudflare Tunnel 嘅 Streamable HTTP 入口，用 OAuth 登入（詳見下一節）。
+RAG is wrapped in a read-only MCP server exposing three tools — `rag_search`, `rag_read` and `rag_list` — so every AI shares the same library:
 
-咁樣問功課嗰陣，唔使再逐份 PDF 拖入對話。成份筆記塞入去隨時用幾萬至十幾萬 token；用 `rag_search` 每次只攞最相關嗰幾頁，通常幾千 token 就夠。
+- Home agents: run directly on the VM, locally;
+- Coding agents such as Claude Code and Codex: via SSH over stdio;
+- ChatGPT, plus web and mobile Claude: through a Streamable HTTP endpoint on Cloudflare Tunnel, signing in with OAuth (details in the next section).
 
-#### 畀 ChatGPT 同 Claude 用：Cloudflare Access 做 OAuth
-第一版用固定 token 放喺 `x-api-key` header。Claude 支援呢種做法，但 ChatGPT 嘅自訂 connector 只接受 OAuth 或者完全唔驗證，冇地方填 API key。我唔想自己寫一個 OAuth 伺服器，最後用咗 Cloudflare Access 嘅 **Managed OAuth**（測試版）：
+Now, when I ask about coursework, I no longer drag PDFs into the chat one by one. Stuffing the whole set of notes in can easily cost tens of thousands to over a hundred thousand tokens; with `rag_search` I only pull the few most relevant pages, usually a few thousand tokens.
 
+#### For ChatGPT and Claude: OAuth via Cloudflare Access
+
+The first version used a static token in the `x-api-key` header. Claude supports that, but ChatGPT's custom connectors only accept OAuth or no authentication at all — there's nowhere to put an API key. I didn't want to write my own OAuth server, so I ended up using Cloudflare Access's **Managed OAuth** (beta):
+
+```text
+ChatGPT / Claude (their cloud servers)
+  → public domain (Cloudflare Access: OAuth, my email only, one-time-code login)
+  → Cloudflare Tunnel (cloudflared on the NAS)
+  → MCP server on the VM (verifies the JWT Access issues)
 ```
-ChatGPT / Claude（佢哋嘅雲端伺服器）
-  → 公開網域（Cloudflare Access：OAuth，只准我個 email，一次性驗證碼登入）
-  → Cloudflare Tunnel（NAS 上面嘅 cloudflared）
-  → VM 上面嘅 MCP server（驗 Access 簽發嘅 JWT）
-```
 
-- **Access 負責成個 OAuth 流程**：佢會提供 discovery metadata，支援 client 自動登記（DCR）同 PKCE S256，之後簽發 token。冇登入嘅請求喺 Cloudflare 已經回 401，根本去唔到屋企。
-- **開之前先核對 ChatGPT 嘅要求**：用 curl 讀 metadata，確認有 S256、有 `registration_endpoint`、`issuer` 同 `authorization_servers` 完全一樣，先至改後端。
-- **收窄設定**：redirect URI 只准 ChatGPT 同 Claude 嘅 callback，localhost 同 loopback client 都閂咗。
-- **後端仍然要自己驗**：Access 會將 `Cf-Access-Jwt-Assertion` 轉送到 origin。我喺 MCP server 檢查簽名、`aud`、`iss`、過期時間同 email 白名單。
-- **唔加套件**：VM 用 macOS 內置嘅 Python 3.9，冇 JWT 函式庫。RS256 驗證其實只係 RSA PKCS#1 v1.5：用 `pow(sig, e, n)` 還原，再同預期嘅 padding 加 SHA-256 DigestInfo 比較，大約 30 行。我用 openssl 簽咗 9 個測試 token（正確、錯 aud、錯 iss、過期、其他 email、改過內容、`alg: none`、未知 kid、亂碼），全部判斷正確先上線。
-- **一個陷阱**：原本計劃加 WAF 規則，只准 Anthropic 嘅 IP 段。但咁做會擋走 ChatGPT。有 Access 擋住未登入嘅請求，就唔再需要呢條規則。
+- **Access handles the whole OAuth flow**: it serves discovery metadata, supports dynamic client registration (DCR) and PKCE S256, and then issues tokens. Requests without a login get a 401 at Cloudflare and never reach the house.
+- **Check ChatGPT's requirements before switching it on**: curl the metadata and confirm S256 is there, that there's a `registration_endpoint`, and that `issuer` and `authorization_servers` match exactly — only then change the backend.
+- **Tighten the config**: redirect URIs only allow the ChatGPT and Claude callbacks; localhost and loopback clients are disabled.
+- **Still verify it yourself at the backend**: Access forwards `Cf-Access-Jwt-Assertion` to the origin. My MCP server checks the signature, `aud`, `iss`, expiry and the email allowlist.
+- **No extra packages**: the VM runs macOS's built-in Python 3.9, which has no JWT library. RS256 verification really just is RSA PKCS#1 v1.5: recover the value with `pow(sig, e, n)`, then compare it against the expected padding plus SHA-256 DigestInfo — about 30 lines. I signed 9 test tokens with openssl (valid, wrong aud, wrong iss, expired, other email, tampered content, `alg: none`, unknown kid, garbage); all were judged correctly before I shipped.
+- **One trap**: I originally planned a WAF rule allowing only Anthropic's IP ranges. That would have blocked ChatGPT. With Access blocking unauthenticated requests, the rule is no longer needed.
 
-結果兩邊都用到：喺 ChatGPT 問「first principle 點計」，佢會自己叫 `rag_search`，然後引用我 tutorial 嘅原題作答；Claude 搵分部積分嘅例題，大約 4 秒有結果。
+Both work now: ask ChatGPT how to differentiate from first principles and it calls `rag_search` itself, then answers by quoting the original problem from my tutorial; ask Claude for an example of integration by parts and it gets a result in about 4 seconds.
 
-要留意，經呢個入口查到嘅筆記內容會傳去 OpenAI 或者 Anthropic，所以私人文件喺入庫嗰陣已經剔走，唔會入索引。
+Note that note content retrieved through this endpoint is sent to OpenAI or Anthropic, so private documents were filtered out at ingestion time and never indexed.
 
-### 學到嘅嘢
-- **先量度，後優化。** 冇評估集嘅話，「感覺好咗」好多時係錯覺。
-- **大批改動要排開做。** 每個 agent 都有自己嘅索引，一次過改幾十份文件，就會同時重新 embed 幾次。我試過咁做，塞爆咗 iGPU，令 agent 好似卡住咗。
-- **細模型配合好嘅流程，比大模型亂用更有效。** 呢套嘢最貴嘅部件只係一張平時瞓覺嘅遊戲顯示卡。
+### What I learned
+
+- **Measure first, optimise second.** Without an eval set, "it feels better" is often an illusion.
+- **Spread big batch changes out.** Each agent has its own index, so changing dozens of documents in one go re-embeds them several times over. I did that once, saturated the iGPU, and the agents looked stuck.
+- **A small model with a good pipeline beats a big model used carelessly.** The most expensive part of this setup is just a gaming GPU that sleeps most of the time.
