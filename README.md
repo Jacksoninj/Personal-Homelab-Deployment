@@ -9,7 +9,7 @@ A tech-blog on the road to all-in-one homelab
 
 *2026-12-07*
 
-I wanted a private AI assistant that runs around the clock. It has to remember things, take orders over Telegram, and instantly find my university notes. I didn't want to rent a cloud server, so I ended up using an old mini PC (8th-gen i5 with integrated UHD 630), plus a Windows machine that usually sleeps but has an RTX 4080. This post records the overall architecture and a few pitfalls I ran into.
+I wanted a private AI assistant that runs around the clock. It has to remember things, take instructions over Telegram, and instantly find my university notes. I didn't want to rent a cloud server, so I ended up using an old mini PC (8th-gen i5 with integrated UHD 630), plus a Windows machine that usually sleeps but has an RTX 4080. This post records the overall architecture and a few pitfalls I ran into.
 
 ### Architecture at a glance
 
@@ -39,7 +39,7 @@ I wanted a private AI assistant that runs around the clock. It has to remember t
 1. **PDFs with a text layer**: extract the text directly.
 2. **Scanned pages, math and charts**: hand them to Qwen4 to transcribe into Markdown and LaTeX; charts become tables. While the GPU machine is asleep, fall back to macOS's built-in OCR, mark the item as pending, and redo it once the machine wakes up.
 3. **Office files**: LibreOffice converts them to PDF inside a sandbox with networking disabled; Excel is unpacked directly into tables; PowerPoint is read together with the speaker notes.
-4. Each document becomes a single Markdown file with one `## Page N` heading per page, and the original page images are kept alongside for cross-checking.
+4. Each document becomes a single Markdown file with one `## 第 N 頁` ("Page N") heading per page, and the original page images are kept alongside for cross-checking.
 
 #### Embedding and rerank on the iGPU
 
@@ -75,7 +75,7 @@ RAG is wrapped in a read-only MCP server exposing three tools — `rag_search`, 
 - Coding agents such as Claude Code and Codex: via SSH over stdio;
 - ChatGPT, plus web and mobile Claude: through a Streamable HTTP endpoint on Cloudflare Tunnel, signing in with OAuth (details in the next section).
 
-Now, when I ask about coursework, I no longer drag PDFs into the chat one by one. Stuffing the whole set of notes in can easily cost tens of thousands to over a hundred thousand tokens; with `rag_search` I only pull the few most relevant pages, usually a few thousand tokens.
+Now, when I ask about coursework, I no longer drag PDFs into the chat one by one. Pasting in a whole document can easily cost tens of thousands to over a hundred thousand tokens; with `rag_search` I only pull the few most relevant pages, usually a few thousand tokens.
 
 #### For ChatGPT and Claude: OAuth via Cloudflare Access
 
@@ -92,12 +92,12 @@ ChatGPT / Claude (their cloud servers)
 - **Check ChatGPT's requirements before switching it on**: curl the metadata and confirm S256 is there, that there's a `registration_endpoint`, and that `issuer` and `authorization_servers` match exactly — only then change the backend.
 - **Tighten the config**: redirect URIs only allow the ChatGPT and Claude callbacks; localhost and loopback clients are disabled.
 - **Still verify it yourself at the backend**: Access forwards `Cf-Access-Jwt-Assertion` to the origin. My MCP server checks the signature, `aud`, `iss`, expiry and the email allowlist.
-- **No extra packages**: the VM runs macOS's built-in Python 3.9, which has no JWT library. RS256 verification really just is RSA PKCS#1 v1.5: recover the value with `pow(sig, e, n)`, then compare it against the expected padding plus SHA-256 DigestInfo — about 30 lines. I signed 9 test tokens with openssl (valid, wrong aud, wrong iss, expired, other email, tampered content, `alg: none`, unknown kid, garbage); all were judged correctly before I shipped.
+- **No extra packages**: the VM runs macOS's built-in Python 3.9, which has no JWT library. RS256 verification is really just RSA PKCS#1 v1.5: recover the value with `pow(sig, e, n)`, then compare it against the expected padding plus SHA-256 DigestInfo — about 30 lines. I signed 9 test tokens with openssl (valid, wrong aud, wrong iss, expired, other email, tampered content, `alg: none`, unknown kid, garbage); all were judged correctly before I shipped.
 - **One trap**: I originally planned a WAF rule allowing only Anthropic's IP ranges. That would have blocked ChatGPT. With Access blocking unauthenticated requests, the rule is no longer needed.
 
 Both work now: ask ChatGPT how to differentiate from first principles and it calls `rag_search` itself, then answers by quoting the original problem from my tutorial; ask Claude for an example of integration by parts and it gets a result in about 4 seconds.
 
-Note that note content retrieved through this endpoint is sent to OpenAI or Anthropic, so private documents were filtered out at ingestion time and never indexed.
+Note that content retrieved through this endpoint is sent to OpenAI or Anthropic, so private documents were filtered out at ingestion time and never indexed.
 
 ### What I learned
 
